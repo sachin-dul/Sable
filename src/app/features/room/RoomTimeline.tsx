@@ -1,12 +1,4 @@
-import {
-  Fragment,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  useLayoutEffect,
-} from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Editor } from 'slate';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { PushProcessor, Room, Direction } from '$types/matrix-sdk';
@@ -235,12 +227,14 @@ export function RoomTimeline({
 
   const topOffset = (showRoomIntro ? 1 : 0) + (showTopLoader ? 1 : 0);
   const totalChildren = topOffset + processedEvents.length + (showBottomLoader ? 1 : 0);
+  const reversedEvents = useMemo(() => [...processedEvents].reverse(), [processedEvents]);
 
   useEffect(() => {
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     if (timelineSync.focusItem) {
       if (timelineSync.focusItem.scrollTo) {
-        const targetChildIndex = topOffset + timelineSync.focusItem.index;
+        const targetChildIndex =
+          topOffset + (processedEvents.length - 1 - timelineSync.focusItem.index);
 
         if (targetChildIndex >= 0 && targetChildIndex < totalChildren) {
           virtualizerRef.current?.scrollToIndex(targetChildIndex, {
@@ -282,7 +276,7 @@ export function RoomTimeline({
         : undefined;
 
       if (absoluteIndex !== undefined) {
-        const targetChildIndex = topOffset + absoluteIndex;
+        const targetChildIndex = topOffset + (processedEvents.length - 1 - absoluteIndex);
         virtualizerRef.current?.scrollToIndex(targetChildIndex, {
           align: 'start',
         });
@@ -320,7 +314,7 @@ export function RoomTimeline({
         : undefined;
 
       if (typeof absoluteIndex === 'number') {
-        const targetChildIndex = topOffset + absoluteIndex;
+        const targetChildIndex = topOffset + (processedEvents.length - 1 - absoluteIndex);
         virtualizerRef.current?.scrollToIndex(targetChildIndex, {
           align: 'center',
         });
@@ -525,8 +519,7 @@ export function RoomTimeline({
                 onRetry={() => timelineSync.handleTimelinePagination(true)}
               />
             )}
-
-            {processedEvents.map((eventData) => (
+            {reversedEvents.map((eventData) => (
               <div key={eventData.id} style={{ display: 'flex', flexDirection: 'column' }}>
                 {eventData.willRenderDayDivider && (
                   <MessageBase space={messageSpacing}>
@@ -571,7 +564,7 @@ export function RoomTimeline({
               />
             )}
           </Virtualizer>
-          <div style={{ height: config.space.S400, flexShrink: 0 }} />
+          <div style={{ height: config.space.S600, flexShrink: 0 }} />
           <div ref={sentryRef} style={{ height: '1px', width: '100%', flexShrink: 0 }} />
         </div>
       </Scroll>
