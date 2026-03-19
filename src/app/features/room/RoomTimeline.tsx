@@ -2,15 +2,16 @@ import {
   Fragment,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useLayoutEffect,
 } from 'react';
 import { Editor } from 'slate';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { PushProcessor, Room, Direction } from '$types/matrix-sdk';
 import classNames from 'classnames';
+import { Virtualizer, VirtualizerHandle } from 'virtua';
 import {
   as,
   Box,
@@ -30,7 +31,6 @@ import { MessageBase } from '$components/message';
 import { RoomIntro } from '$components/room-intro';
 import { useMatrixClient } from '$hooks/useMatrixClient';
 import { useAlive } from '$hooks/useAlive';
-import { useVirtualPaginator } from '$hooks/useVirtualPaginator';
 import { useDocumentFocusChange } from '$hooks/useDocumentFocusChange';
 import { markAsRead } from '$utils/notifications';
 import {
@@ -66,7 +66,6 @@ import {
   getEventTimeline,
   getFirstLinkedTimeline,
   getInitialTimeline,
-  PAGINATION_LIMIT,
   getEventIdAbsoluteIndex,
 } from '$utils/timeline';
 import { useScrollManager } from '$hooks/useScrollManager';
@@ -185,8 +184,8 @@ export function RoomTimeline({
   const openThreadId = useAtomValue(openThreadAtom);
   const setOpenThread = useSetAtom(openThreadAtom);
 
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const messageListRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const virtualizerRef = useRef<VirtualizerHandle>(null);
 
   const { isAtBottom, onScroll, scrollToBottom, sentryRef } = useScrollManager(scrollRef);
 
@@ -208,40 +207,46 @@ export function RoomTimeline({
     readUptoEventIdRef,
   });
 
-  const virtualPaginator = useVirtualPaginator({
-    count: timelineSync.eventsLength,
-    limit: PAGINATION_LIMIT,
-    range: timelineSync.timeline.range,
-    onRangeChange: useCallback(
-      (newRange) => {
-        timelineSync.setTimeline((ct) => {
-          const deltaStart = Math.abs(ct.range.start - newRange.start);
-          const deltaEnd = Math.abs(ct.range.end - newRange.end);
-          if (deltaStart < 3 && deltaEnd < 3) return ct;
-          return { ...ct, range: newRange };
-        });
-      },
-      [timelineSync]
-    ),
-    getScrollElement: useCallback(() => scrollRef.current, []),
-    getItemElement: useCallback(
-      (index: number) =>
-        (scrollRef.current?.querySelector(`[data-message-item="${index}"]`) as HTMLElement) ??
-        undefined,
-      []
-    ),
-    onEnd: timelineSync.handleTimelinePagination,
+  const timelineItems = useMemo(
+    () => Array.from({ length: timelineSync.eventsLength }, (_, i) => i),
+    [timelineSync.eventsLength]
+  );
+
+  const processedEvents = useProcessedTimeline({
+    items: timelineItems,
+    linkedTimelines: timelineSync.timeline.linkedTimelines,
+    ignoredUsersSet,
+    showHiddenEvents,
+    showTombstoneEvents,
+    mxUserId: mx.getUserId(),
+    readUptoEventId: readUptoEventIdRef.current,
   });
+
+  const showRoomIntro =
+    !timelineSync.canPaginateBack && timelineSync.rangeAtStart && processedEvents.length > 0;
+  const showTopLoader =
+    timelineSync.canPaginateBack ||
+    !timelineSync.rangeAtStart ||
+    timelineSync.backwardStatus !== 'idle';
+  const showBottomLoader =
+    !timelineSync.liveTimelineLinked ||
+    !timelineSync.rangeAtEnd ||
+    timelineSync.forwardStatus !== 'idle';
+
+  const topOffset = (showRoomIntro ? 1 : 0) + (showTopLoader ? 1 : 0);
+  const totalChildren = topOffset + processedEvents.length + (showBottomLoader ? 1 : 0);
 
   useEffect(() => {
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     if (timelineSync.focusItem) {
       if (timelineSync.focusItem.scrollTo) {
-        virtualPaginator.scrollToItem(timelineSync.focusItem.index, {
-          behavior: reducedMotion ? 'instant' : 'smooth',
-          align: 'center',
-          stopInView: true,
-        });
+        const targetChildIndex = topOffset + timelineSync.focusItem.index;
+
+        if (targetChildIndex >= 0 && targetChildIndex < totalChildren) {
+          virtualizerRef.current?.scrollToIndex(targetChildIndex, {
+            align: 'center',
+          });
+        }
         timelineSync.setFocusItem((prev) => (prev ? { ...prev, scrollTo: false } : undefined));
       }
       timeoutId = setTimeout(() => {
@@ -253,7 +258,14 @@ export function RoomTimeline({
         clearTimeout(timeoutId);
       }
     };
-  }, [timelineSync.focusItem, virtualPaginator, timelineSync, reducedMotion]);
+  }, [
+    timelineSync.focusItem,
+    timelineSync,
+    reducedMotion,
+    topOffset,
+    processedEvents.length,
+    totalChildren,
+  ]);
 
   useEffect(() => {
     if (eventId) return;
@@ -270,15 +282,21 @@ export function RoomTimeline({
         : undefined;
 
       if (absoluteIndex !== undefined) {
-        virtualPaginator.scrollToItem(absoluteIndex, {
-          behavior: 'instant',
+        const targetChildIndex = topOffset + absoluteIndex;
+        virtualizerRef.current?.scrollToIndex(targetChildIndex, {
           align: 'start',
-          stopInView: true,
         });
         setUnreadInfo((prev) => (prev ? { ...prev, scrollTo: false } : prev));
       }
     }
-  }, [room, unreadInfo, timelineSync.timeline.linkedTimelines, virtualPaginator, eventId]);
+  }, [
+    room,
+    unreadInfo,
+    timelineSync.timeline.linkedTimelines,
+    eventId,
+    topOffset,
+    processedEvents.length,
+  ]);
 
   const actions = useTimelineActions({
     room,
@@ -302,26 +320,15 @@ export function RoomTimeline({
         : undefined;
 
       if (typeof absoluteIndex === 'number') {
-        virtualPaginator.scrollToItem(absoluteIndex, {
-          behavior: reducedMotion ? 'instant' : 'smooth',
+        const targetChildIndex = topOffset + absoluteIndex;
+        virtualizerRef.current?.scrollToIndex(targetChildIndex, {
           align: 'center',
-          stopInView: true,
         });
         timelineSync.setFocusItem({ index: absoluteIndex, scrollTo: false, highlight: true });
       } else {
         timelineSync.loadEventTimeline(id);
       }
     },
-  });
-
-  const processedEvents = useProcessedTimeline({
-    items: virtualPaginator.getItems(),
-    linkedTimelines: timelineSync.timeline.linkedTimelines,
-    ignoredUsersSet,
-    showHiddenEvents,
-    showTombstoneEvents,
-    mxUserId: mx.getUserId(),
-    readUptoEventId: readUptoEventIdRef.current,
   });
 
   const linkifyOpts = useMemo(
@@ -465,96 +472,108 @@ export function RoomTimeline({
       <Scroll
         ref={scrollRef}
         visibility="Hover"
+        className={css.messageList}
         onScroll={() => {
           onScroll();
+
           if (scrollRef.current) {
-            scrollDataRef.current.scrollTop = scrollRef.current.scrollTop;
-            scrollDataRef.current.scrollHeight = scrollRef.current.scrollHeight;
+            const { scrollTop, scrollHeight, clientHeight } = scrollRef.current;
+            scrollDataRef.current.scrollTop = scrollTop;
+            scrollDataRef.current.scrollHeight = scrollHeight;
+
+            if (
+              scrollTop <= 400 &&
+              timelineSync.backwardStatus === 'idle' &&
+              timelineSync.canPaginateBack
+            ) {
+              timelineSync.handleTimelinePagination(true);
+            }
+
+            if (
+              scrollHeight - scrollTop - clientHeight <= 400 &&
+              timelineSync.forwardStatus === 'idle' &&
+              (!timelineSync.liveTimelineLinked || !timelineSync.rangeAtEnd)
+            ) {
+              timelineSync.handleTimelinePagination(false);
+            }
           }
         }}
       >
-        <Box
-          ref={messageListRef}
-          className={css.messageList}
-          style={{ minHeight: '100%', padding: `${config.space.S600} 0` }}
-        >
-          {(!timelineSync.liveTimelineLinked ||
-            !timelineSync.rangeAtEnd ||
-            timelineSync.forwardStatus !== 'idle') && (
-            <PaginationLoader
-              status={timelineSync.forwardStatus}
-              direction="forward"
-              isCompact={messageLayout === MessageLayout.Compact}
-              isEmpty={virtualPaginator.getItems().length === 0}
-              onRetry={() => timelineSync.handleTimelinePagination(false)}
-              observerRef={virtualPaginator.observeFrontAnchor}
-            />
-          )}
-
-          {processedEvents.map((eventData) => (
-            <Fragment key={eventData.id}>
-              {renderMatrixEvent(
-                eventData.mEvent.getType(),
-                typeof eventData.mEvent.getStateKey() === 'string',
-                eventData.id,
-                eventData.mEvent,
-                eventData.itemIndex,
-                eventData.timelineSet,
-                eventData.collapsed
-              )}
-
-              {eventData.willRenderDayDivider && (
-                <MessageBase space={messageSpacing}>
-                  <TimelineDivider variant="Surface">
-                    <Badge as="span" size="500" variant="Secondary" fill="None" radii="300">
-                      <Text size="L400">{getDayDividerText(eventData.mEvent.getTs())}</Text>
-                    </Badge>
-                  </TimelineDivider>
-                </MessageBase>
-              )}
-
-              {eventData.willRenderNewDivider && (
-                <MessageBase space={messageSpacing}>
-                  <TimelineDivider style={{ color: color.Success.Main }} variant="Inherit">
-                    <Badge as="span" size="500" variant="Success" fill="Solid" radii="300">
-                      <Text size="L400">New Messages</Text>
-                    </Badge>
-                  </TimelineDivider>
-                </MessageBase>
-              )}
-            </Fragment>
-          ))}
-
-          {(timelineSync.canPaginateBack ||
-            !timelineSync.rangeAtStart ||
-            timelineSync.backwardStatus !== 'idle') && (
-            <PaginationLoader
-              status={timelineSync.backwardStatus}
-              direction="backward"
-              isCompact={messageLayout === MessageLayout.Compact}
-              isEmpty={virtualPaginator.getItems().length === 0}
-              onRetry={() => timelineSync.handleTimelinePagination(true)}
-              observerRef={
-                timelineSync.eventsLength > 0 || !timelineSync.liveTimelineLinked
-                  ? virtualPaginator.observeBackAnchor
-                  : undefined
-              }
-            />
-          )}
-
-          {!timelineSync.canPaginateBack &&
-            timelineSync.rangeAtStart &&
-            processedEvents.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100%' }}>
+          <div style={{ flexGrow: 1, minHeight: 0 }} />
+          <Virtualizer ref={virtualizerRef} scrollRef={scrollRef} shift>
+            {showRoomIntro && (
               <div
+                key="room-intro"
                 style={{
-                  padding: `${config.space.S700} ${config.space.S400} ${config.space.S600} ${messageLayout === MessageLayout.Compact ? config.space.S400 : toRem(64)}`,
+                  padding: `${config.space.S700} ${config.space.S400} ${config.space.S600} ${
+                    messageLayout === MessageLayout.Compact ? config.space.S400 : toRem(64)
+                  }`,
                 }}
               >
                 <RoomIntro room={room} />
               </div>
             )}
+
+            {showTopLoader && (
+              <PaginationLoader
+                key="top-loader"
+                status={timelineSync.backwardStatus}
+                direction="backward"
+                isCompact={messageLayout === MessageLayout.Compact}
+                isEmpty={processedEvents.length === 0}
+                onRetry={() => timelineSync.handleTimelinePagination(true)}
+              />
+            )}
+
+            {processedEvents.map((eventData) => (
+              <div key={eventData.id} style={{ display: 'flex', flexDirection: 'column' }}>
+                {eventData.willRenderDayDivider && (
+                  <MessageBase space={messageSpacing}>
+                    <TimelineDivider variant="Surface">
+                      <Badge as="span" size="500" variant="Secondary" fill="None" radii="300">
+                        <Text size="L400">{getDayDividerText(eventData.mEvent.getTs())}</Text>
+                      </Badge>
+                    </TimelineDivider>
+                  </MessageBase>
+                )}
+
+                {eventData.willRenderNewDivider && (
+                  <MessageBase space={messageSpacing}>
+                    <TimelineDivider style={{ color: color.Success.Main }} variant="Inherit">
+                      <Badge as="span" size="500" variant="Success" fill="Solid" radii="300">
+                        <Text size="L400">New Messages</Text>
+                      </Badge>
+                    </TimelineDivider>
+                  </MessageBase>
+                )}
+
+                {renderMatrixEvent(
+                  eventData.mEvent.getType(),
+                  typeof eventData.mEvent.getStateKey() === 'string',
+                  eventData.id,
+                  eventData.mEvent,
+                  eventData.itemIndex,
+                  eventData.timelineSet,
+                  eventData.collapsed
+                )}
+              </div>
+            ))}
+
+            {showBottomLoader && (
+              <PaginationLoader
+                key="bottom-loader"
+                status={timelineSync.forwardStatus}
+                direction="forward"
+                isCompact={messageLayout === MessageLayout.Compact}
+                isEmpty={processedEvents.length === 0}
+                onRetry={() => timelineSync.handleTimelinePagination(false)}
+              />
+            )}
+          </Virtualizer>
+          <div style={{ height: config.space.S400, flexShrink: 0 }} />
           <div ref={sentryRef} style={{ height: '1px', width: '100%', flexShrink: 0 }} />
-        </Box>
+        </div>
       </Scroll>
 
       {!isAtBottom && (

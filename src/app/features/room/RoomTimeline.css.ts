@@ -32,21 +32,16 @@ export type TimelineFloatVariants = RecipeVariants<typeof TimelineFloat>;
 
 export const messageList = style({
   display: 'flex',
-  flexDirection: 'column-reverse',
+  flexDirection: 'column',
   width: '100%',
-  overflowAnchor: 'none',
-});
-
-globalStyle(`body ${messageList} > *`, {
-  overflowAnchor: 'none',
 });
 
 globalStyle(`body ${messageList} [data-message-id]`, {
-  overflowAnchor: 'auto',
   transition: 'background-color 0.1s ease-in-out !important',
   position: 'relative',
   zIndex: 1,
 });
+
 globalStyle(`body ${messageList} [data-message-id]:hover`, {
   backgroundColor: 'var(--sable-surface-container-hover) !important',
   zIndex: 2,
